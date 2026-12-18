@@ -4,6 +4,7 @@ import { SigninSchema, SignupSchema } from "../types";
 import { prismaClient } from "../db";
 import jwt from "jsonwebtoken";
 import { JWT_PASSWORD } from "../config";
+import { hashPassword, verifyPassword } from "../password";
 
 const router = Router();
 
@@ -30,7 +31,7 @@ router.post("/signup", async (req: Request, res: Response) => {
         await prismaClient.user.create({
             data: {
                 email: parsedData.data.username,
-                password: parsedData.data.password,
+                password: await hashPassword(parsedData.data.password),
                 name: parsedData.data.name,
             },
         });
@@ -53,13 +54,10 @@ router.post("/signin",async (req: Request, res: Response) => {
         }
 
         const user = await prismaClient.user.findFirst({
-            where: {
-                email: parsedData.data.username,
-                password: parsedData.data.password,
-            },
+            where: { email: parsedData.data.username },
          });
 
-         if(!user){
+         if (!user || !(await verifyPassword(parsedData.data.password, user.password))) {
              res.status(403).json({message: "Incorrect credentials"});
              return;
          }

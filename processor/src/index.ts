@@ -1,130 +1,57 @@
 import { PrismaClient } from "@prisma/client";
-import { JsonObject } from "@prisma/client/runtime/library";
-import { Kafka } from "kafkajs";
-import { parse } from "./parser";
-import { sendEmail } from "./email";
-import { sendSol } from "./solana";
+import { createKafka, TOPIC_NAME } from "./kafka";
 
-const prismaClient = new PrismaClient();
-const TOPIC_NAME = "zap-events";
+const client = new PrismaClient();
+const kafka = createKafka("outbox-processor");
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS) || 2000;
 
-const kafka = new Kafka({
-    clientId: "outbox-processor-2",
-    brokers: (process.env.KAFKA_BROKER || "localhost:9092").split(",")
-});
-
-async function main() {
-    const consumer = kafka.consumer({ groupId: "main-worker-2" });
-    await consumer.connect();
-    const producer = kafka.producer();
-    await producer.connect();
-
-    await consumer.subscribe({ topic: TOPIC_NAME, fromBeginning: true });
-
-    await consumer.run({
-        autoCommit: false,
-        eachMessage: async ({ topic, partition, message }) => {
-            console.log({
-                partition,
-                offset: message.offset,
-                value: message.value?.toString(),
-            });
-
-            const rawMessage = message.value?.toString() || ""; // Ensure string
-
-            let parsedValue;
-            try {
-                parsedValue = JSON.parse(rawMessage);
-            } catch (error) {
-                console.error("Invalid JSON received:", rawMessage, error);
-                return; // Skip processing this message
-            }
-
-            const zapRunId = parsedValue.zapRunId;
-            const stage = parsedValue.stage;
-
-            if (!zapRunId || stage === undefined) {
-                console.error("Invalid message format, missing zapRunId or stage.");
-                return;
-            }
-
-            const zapRunDetails = await prismaClient.zapRun.findFirst({
-                where: { id: zapRunId },
-                include: {
-                    zap: {
-                        include: {
-                            actions: { include: { type: true } }
-                        }
-                    }
-                }
-            });
-
-            if (!zapRunDetails) {
-                console.error(`No zapRun found for ID: ${zapRunId}`);
-                return;
-            }
-
-            const currentAction = zapRunDetails.zap.actions.find(x => x.sortingOrder === stage);
-
-            if (!currentAction) {
-                console.error(`No action found for stage ${stage}`);
-                return;
-            }
-
-            const zapRunMetadata = zapRunDetails.metadata ?? {}; // ✅ Ensure metadata is always an object
-
-            if (currentAction.type.id === "email") {
-                const body = parse((currentAction.metadata as JsonObject)?.body as string || "", zapRunMetadata);
-                const to = parse((currentAction.metadata as JsonObject)?.email as string || "", zapRunMetadata);
-
-                if (!to || !body) {
-                    console.error("Email parameters missing!");
-                    return;
-                }
-
-                console.log(`Sending email to ${to} with body: ${body}`);
-                await sendEmail(to, body);
-            }
-
-            if (currentAction.type.id === "send-sol") {
-                const amount = parse((currentAction.metadata as JsonObject)?.amount as string || "", zapRunMetadata);
-                const address = parse((currentAction.metadata as JsonObject)?.address as string || "", zapRunMetadata);
-
-                if (!amount || !address) {
-                    console.error("Solana transaction parameters missing!");
-                    return;
-                }
-
-                console.log(`Sending SOL of ${amount} to address ${address}`);
-                await sendSol(address, amount);
-            }
-
-            await new Promise(r => setTimeout(r, 500));
-
-            const lastStage = (zapRunDetails.zap.actions.length || 1) - 1;
-            if (lastStage !== stage) {
-                console.log("Pushing back to the queue");
-                await producer.send({
-                    topic: TOPIC_NAME,
-                    messages: [{
-                        value: JSON.stringify({
-                            stage: stage + 1,
-                            zapRunId
-                        })
-                    }]
-                });
-            }
-
-            console.log("Processing done");
-
-            // ✅ Commit offsets safely
-            await consumer.commitOffsets([{
-                topic: TOPIC_NAME,
-                partition: partition,
-                offset: (parseInt(message.offset) + 1).toString()
-            }]);
+async function ensureTopic() {
+    const admin = kafka.admin();
+    await admin.connect();
+    try {
+        const topics = await admin.listTopics();
+        if (!topics.includes(TOPIC_NAME)) {
+            await admin.createTopics({ topics: [{ topic: TOPIC_NAME, numPartitions: 1 }] });
+            console.log(`Created topic ${TOPIC_NAME}`);
         }
-    });
+    } catch (e) {
+        console.warn(`Could not verify/create topic ${TOPIC_NAME} (create it manually if needed):`, e);
+    } finally {
+        await admin.disconnect();
+    }
 }
 
-main();
+async function main() {
+    await ensureTopic();
+    const producer = kafka.producer();
+    await producer.connect();
+    console.log("Processor started, polling outbox...");
+
+    while (true) {
+        try {
+            const pendingRows = await client.zapRunOutbox.findMany({ take: 10 });
+
+            if (pendingRows.length > 0) {
+                await producer.send({
+                    topic: TOPIC_NAME,
+                    messages: pendingRows.map(r => ({
+                        value: JSON.stringify({ zapRunId: r.zapRunId, stage: 0 }),
+                    })),
+                });
+
+                await client.zapRunOutbox.deleteMany({
+                    where: { id: { in: pendingRows.map(r => r.id) } },
+                });
+                console.log(`Published ${pendingRows.length} zap run(s)`);
+            }
+        } catch (e) {
+            console.error("Processor loop error:", e);
+        }
+        await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+    }
+}
+
+main().catch(e => {
+    console.error(e);
+    process.exit(1);
+});

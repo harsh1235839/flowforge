@@ -1,17 +1,13 @@
 import { PrismaClient } from "@prisma/client";
 import { JsonObject } from "@prisma/client/runtime/library";
-import { Kafka } from "kafkajs";
+import { createKafka, TOPIC_NAME } from "./kafka";
 import { parse } from "./parser";
 import { sendEmail } from "./email";
 import { sendSol } from "./solana";
 
 const prismaClient = new PrismaClient();
-const TOPIC_NAME = "zap-events";
 
-const kafka = new Kafka({
-    clientId: "outbox-processor-2",
-    brokers: (process.env.KAFKA_BROKER || "localhost:9092").split(",")
-});
+const kafka = createKafka("flowforge-worker");
 
 async function main() {
     const consumer = kafka.consumer({ groupId: "main-worker-2" });
@@ -128,4 +124,7 @@ async function main() {
     });
 }
 
-main();
+main().catch(e => {
+    console.error(e);
+    process.exit(1);
+});

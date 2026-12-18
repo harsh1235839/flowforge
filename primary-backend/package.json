@@ -6,7 +6,9 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "tsc -b && node dist/index.js",
     "build": "prisma generate && npx --yes -p typescript@5 tsc -b",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "migrate": "prisma migrate deploy",
+    "seed": "node prisma/seed.js"
   },
   "keywords": [],
   "author": "",
